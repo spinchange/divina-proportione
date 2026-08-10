@@ -4,11 +4,54 @@ edition: cream leaf, red rubrics, red drop capitals, plates inline at their chap
 """
 import base64
 import io
+import json
 import re
 from pathlib import Path
 
 import pymupdf
 from PIL import Image
+
+from build import to_roman
+
+ROMAN_VAL = {'I': 1, 'V': 5, 'X': 10, 'L': 50}
+
+
+def from_roman(s):
+    total = 0
+    for a, b in zip(s, s[1:] + " "):
+        v = ROMAN_VAL.get(a, 0)
+        total += -v if ROMAN_VAL.get(b, 0) > v else v
+    return total
+
+
+def painted_to_pos(v):
+    """Painted plate numeral (value) -> plate position in the codex."""
+    if 1 <= v <= 40:
+        return v + 1
+    if v == 41:
+        return 1
+    if v == 42:
+        return 58
+    if 43 <= v <= 58:
+        return v - 1
+    if v == 61:
+        return 60
+    return None
+
+
+def pos_to_painted(p):
+    """Plate position -> painted numeral string (None where the codex is unclear)."""
+    if p == 1:
+        return "XLI"
+    if 2 <= p <= 41:
+        return to_roman(p - 1)
+    if 42 <= p <= 57:
+        return to_roman(p + 1)
+    if p == 58:
+        return "XLII"
+    if p == 60:
+        return "LXI"
+    return None
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "web" / "divina.html"
@@ -137,8 +180,53 @@ def main():
                          for li in p.splitlines()) + "</ul>"
         for p in pre_paras[2:])
 
-    def render_body(body_md, roman):
-        out, first_done = [], False
+    # ---- marginalia: Pacioli's red plate numerals, recovered by build.py ----
+    raw_margins = json.load(open(ROOT / "margins.json", encoding="utf-8"))
+    margins = {}                      # (chapter, para) -> [numeral, ...]
+    for h in raw_margins:
+        if (h["chapter"], h["para"]) == (57, 3):
+            continue                  # unverifiable stray
+        toks = h["numerals"]
+        vals = sorted(from_roman(t) for t in toks)
+        med = vals[len(vals) // 2]
+        fixed = []
+        for t in toks:
+            v = from_roman(t)
+            if v < med / 2:           # prefix lost by the OCR: try L/XL/X
+                cands = [p + t for p in ("L", "XL", "X")]
+                best = min(cands, key=lambda c: abs(from_roman(c) - med))
+                if abs(from_roman(best) - med) < med / 2:
+                    t = best
+            fixed.append(t)
+        fixed = sorted(set(fixed), key=from_roman)
+        margins.setdefault((h["chapter"], h["para"]), []).extend(
+            t for t in fixed if t not in margins.get((h["chapter"], h["para"]), []))
+
+    def marginalia_html(nums):
+        if not nums:
+            return ""
+        links = []
+        for n in nums:
+            pos = painted_to_pos(from_roman(n))
+            if pos:
+                links.append(f'<a href="#plate-{pos}" title="{PLATE_NAMES[pos-1]}">{n}</a>')
+            else:
+                links.append(f"<span>{n}</span>")
+        return '<span class="marginalia" aria-label="plate references in the margin">' \
+               + "".join(links) + "</span>"
+
+    def render_body(body_md, roman, chapno=0):
+        paras = [p for p in (q.strip() for q in body_md.split("\n\n")) if p]
+        n_plain = sum(1 for p in paras if not p.startswith("> ") and p != "---")
+        # clamp margin groups to existing paragraphs (EN merges some IT paragraphs)
+        chap_margins = {}
+        for (c, pi), nums in margins.items():
+            if c == chapno:
+                key = min(pi, max(0, n_plain - 1))
+                merged = chap_margins.get(key, []) + [
+                    n for n in nums if n not in chap_margins.get(key, [])]
+                chap_margins[key] = sorted(merged, key=from_roman)
+        out, first_done, p_idx = [], False, 0
         for para in body_md.split("\n\n"):
             para = para.strip()
             if not para:
@@ -154,7 +242,8 @@ def main():
                 if not first_done and re.match(r"[A-Z]", text):
                     cls = ' class="opener"'
                     first_done = True
-                out.append(f"<p{cls}>{inline(text)}</p>")
+                out.append(f"<p{cls}>{marginalia_html(chap_margins.get(p_idx))}{inline(text)}</p>")
+                p_idx += 1
                 if roman == "I" and "line .ab. shown here" in text:
                     out.append(figure(
                         abline,
@@ -177,12 +266,17 @@ def main():
                           "The opening of the Ambrosiana codex, folio 1 recto — "
                           "dedication cartouche and Sforza miniature", "plate wide")
             figs = figs + "\n"
-        body_html = render_body(body, roman)
+        body_html = render_body(body, roman, chapno=i + 1)
         plate_html = ""
         if roman in PLACEMENT:
             ps = list(PLACEMENT[roman])
             items = "\n".join(
-                figure(plates[p], f'<span class="pn">Plate {p}</span> {PLATE_NAMES[p-1]}')
+                figure(plates[p],
+                       f'<span class="pn">Plate {p}'
+                       + (f' &middot; Tav.&thinsp;{pos_to_painted(p)}' if pos_to_painted(p) else '')
+                       + f'</span> {PLATE_NAMES[p-1]}').replace(
+                           '<figure class="plate">',
+                           f'<figure class="plate" id="plate-{p}">', 1)
                 for p in ps)
             plate_html = f'\n<div class="plates{" solo" if len(ps) == 1 else ""}">{items}</div>'
         sections.append(f"""
@@ -277,7 +371,13 @@ details.toc summary:focus-visible{outline:2px solid var(--rubric); outline-offse
 .eyebrow{font-size:.78rem; letter-spacing:.35em; text-transform:uppercase; color:var(--sepia)}
 h2{color:var(--rubric); font-weight:400; font-size:1.35rem; line-height:1.35;
   margin:.45rem auto 0; max-width:34rem; text-wrap:balance}
-.chapter p{margin:0 0 1.05rem; text-align:justify; hyphens:auto}
+.chapter p{margin:0 0 1.05rem; text-align:justify; hyphens:auto; position:relative}
+.marginalia{position:absolute; left:100%; top:.15em; margin-left:1.7rem;
+  display:flex; flex-direction:column; align-items:flex-start; gap:.18rem;
+  font-size:.78rem; letter-spacing:.1em; color:var(--rubric); white-space:nowrap}
+.marginalia a, .marginalia span{color:var(--rubric); text-decoration:none}
+.marginalia a:hover, .marginalia a:focus-visible{text-decoration:underline}
+@media (max-width:62rem){ .marginalia{display:none} }
 p.opener::first-letter{
   color:var(--rubric); float:left; font-size:3.2em; line-height:.82;
   padding:.04em .08em 0 0; font-weight:400;
@@ -335,6 +435,13 @@ Biblioteca Ambrosiana manuscript dedicated to Ludovico Sforza</p>
 <aside class="apparatus">
 <h3>Translator&rsquo;s note</h3>
 {note_html}
+<p>On wide screens, red roman numerals in the right margin reproduce Pacioli&rsquo;s
+own apparatus: the plate numbers painted in the codex margins, which he explains in
+Chapter&nbsp;LXX (&ldquo;you will look in the margin of the book at the number&hellip;
+and find that same number where the bodies are figured&rdquo;). Each links to its
+plate; the same numeral appears in the plate captions as
+&ldquo;Tav.&rdquo;&nbsp;Recovered from the 1956 edition&rsquo;s margins, they are
+complete where the scan allowed &mdash; a few were lost to the OCR.</p>
 </aside>
 
 {"".join(sections)}

@@ -75,6 +75,7 @@ Body heading blocks found: 70 (expect 70: Cap II-LXXI)
 | 70 (LXX) | 136 | 136 | |
 | 71 (LXXI) | 138 | 137 | |
 
+- fix did not apply: 'cioè a quella inteIIl IIII coscia —_— VII VIII VIHI riore che'
 
 ## Chapter openings (check drop-caps)
 

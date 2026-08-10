@@ -74,7 +74,9 @@ def apply_fix(text, bad, good, count=1):
 
 def classify(lineno, blk):
     text = " ".join(blk)
-    if PAGENUM.fullmatch(text.replace(" ", "")) or ROMAN.fullmatch(text):
+    if ROMAN.fullmatch(text):
+        return "roman", text
+    if PAGENUM.fullmatch(text.replace(" ", "")):
         return "pagenum", text
     if NOISE.fullmatch(text):
         return "noise", text
@@ -122,7 +124,7 @@ def main():
     tav_out, tavseq = [], 0
     for lineno, blk in tav_blocks:
         kind, text = classify(lineno, blk)
-        if kind in ("pagenum", "noise"):
+        if kind in ("pagenum", "noise", "roman"):
             continue
         # OCR debris from the tavola's ruled layout: mostly dashes/symbols
         if sum(c.isalpha() for c in text) < 0.5 * len(text.replace(" ", "")):
@@ -155,6 +157,11 @@ def main():
     for lineno, blk in body_blocks:
         kind, text = classify(lineno, blk)
         if kind in ("pagenum", "noise"):
+            continue
+        if kind == "roman":
+            # a red plate numeral from the margin: keep as a sentinel so its
+            # position survives into the flowed text, extracted later
+            cur["src"].append("⟦" + text + "⟧")
             continue
         if kind == "heading":
             # a bare "Capitulo N." block: its title line sits in the previous
@@ -263,10 +270,68 @@ def main():
         if not n:
             report.append(f"- fix did not apply: {bad!r}")
 
-    # margin plate-numbers (roman) that leaked into the text stream:
-    # glued inside a word ("sonXVII XVIII ... no" = "sonno") or standing alone
-    full = re.sub(r"([a-zà-ù])(?:[IVXH]{2,6}\s+){2,}(?=[a-zà-ù])", r"\1", full)
-    full = re.sub(r"(?<=[.\s])(?:[IVXH]{2,6}\s+){3,}(?=[\[A-Z])", "", full)
+    # margin plate-numbers (roman) that leaked into the text stream: record
+    # their positions (chapter, paragraph) for the web edition's marginalia,
+    # then strip them.  Three shapes: sentinel-wrapped standalone blocks,
+    # runs glued inside a word ("sonXVII XVIII ... no" = "sonno"), and
+    # free-standing runs between sentences.
+    margin_hits = []
+
+    def _coords(pos):
+        chap = full.count("## Capitulo", 0, pos)
+        start = full.rfind("## Capitulo", 0, pos)
+        para = full.count("\n\n", start, pos) - 1  # heading block offset
+        return chap, max(0, para)
+
+    def _norm(tok):
+        tok = tok.replace("H", "II")
+        return tok if re.fullmatch(r"[IVXL]+", tok) else None
+
+    def _record(pos, toks):
+        toks = [t for t in (_norm(t) for t in toks) if t]
+        fixed = []
+        for t in toks:
+            if fixed and t == fixed[-1]:
+                t = t + "I"          # OCR collapsed XXIII/XXIIII etc.
+            fixed.append(t)
+        if fixed:
+            chap, para = _coords(pos)
+            margin_hits.append({"chapter": chap, "para": para, "numerals": fixed})
+
+    for m in re.finditer(r"(?:⟦[IVXL]+⟧\s*)+", full):
+        _record(m.start(), re.findall(r"⟦([IVXL]+)⟧", m.group(0)))
+    full = re.sub(r"\s*⟦[IVXL]+⟧\s*", " ", full)
+    for m in re.finditer(r"([a-zà-ù])((?:[IVXH]{2,8}\s+){2,})(?=[a-zà-ù])", full):
+        _record(m.start(), m.group(2).split())
+    full = re.sub(r"([a-zà-ù])(?:[IVXH]{2,8}\s+){2,}(?=[a-zà-ù])", r"\1", full)
+    for m in re.finditer(r"(?<=[.\s])((?:[IVXH]{2,8}\s+){3,})(?=[\[A-Z])", full):
+        _record(m.start(), m.group(1).split())
+    full = re.sub(r"(?<=[.\s])(?:[IVXH]{2,8}\s+){3,}(?=[\[A-Z])", "", full)
+    full = re.sub(r"  +", " ", full)
+
+    # margin numerals verified directly on the page images but unrecoverable
+    # from the OCR (eaten by earlier OCR damage / editorial fixes):
+    # p.87-88 of the print, chapters XLVIII-XLVIIII.
+    margin_hits += [
+        {"chapter": 48, "para": 0, "numerals": ["I", "II"]},
+        {"chapter": 48, "para": 1, "numerals": ["III", "IIII", "V"]},
+        {"chapter": 49, "para": 0, "numerals": ["VII", "VIII", "VIIII"]},
+    ]
+    # discard hits before the corpi chapters — roman blocks there are OCR
+    # debris, not plate references
+    margin_hits = [h for h in margin_hits if h["chapter"] >= 26]
+    merged = {}
+    for h in sorted(margin_hits, key=lambda h: (h["chapter"], h["para"])):
+        merged.setdefault((h["chapter"], h["para"]), [])
+        for n in h["numerals"]:
+            if n not in merged[(h["chapter"], h["para"])]:
+                merged[(h["chapter"], h["para"])].append(n)
+    margin_hits = [{"chapter": c, "para": p, "numerals": ns}
+                   for (c, p), ns in sorted(merged.items())]
+
+    import json
+    (Path(__file__).parent / "margins.json").write_text(
+        json.dumps(margin_hits, indent=1), encoding="utf-8")
     # drop-capital-era misreads: "che '1" -> "che 'l"; lone "s" -> 5
     full = re.sub(r"(['’‘])1(?=\s)", r"\1l", full)
     full = re.sub(r"(?<=[\s(])s(?=[\s.,;)])", "5", full)
