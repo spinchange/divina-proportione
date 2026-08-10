@@ -58,12 +58,21 @@ PLACEMENT = {
     "LXV": list(range(50, 58)) + [60],
 }
 APPARATUS = {"portrait": 248, "folio1r": 254, "atlantico": 260}
+# printed p. 4 (PDF 35): the red measuring line .ab. in the margin — the datum
+# for the equestrian statue's height ("36 times the line here present")
+ABLINE_PAGE, ABLINE_BOX = 35, (300, 210, 425, 1400)   # at dpi 150
 
 
-def page_data_uri(doc, index, width=640, quality=60):
+def page_data_uri(doc, index, width=640, quality=60, clip=None, dpi=120):
     """Render a PDF page, crop the dark scan border, resize, return jpeg data URI."""
-    pix = doc[index].get_pixmap(dpi=120)
+    pix = doc[index].get_pixmap(dpi=dpi)
     img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+    if clip:
+        img = img.crop(clip)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=quality, optimize=True)
+        return ("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(),
+                img.width, img.height)
     g = img.convert("L")
     bbox = g.point(lambda v: 255 if v > 110 else 0).getbbox()
     if bbox:
@@ -107,6 +116,8 @@ def main():
               for i in range(60)}
     apparatus = {k: page_data_uri(doc, v, width=720, quality=68)
                  for k, v in APPARATUS.items()}
+    abline = page_data_uri(doc, ABLINE_PAGE, quality=72,
+                           clip=ABLINE_BOX, dpi=150)
 
     # split source into preamble / chapters
     parts = re.split(r"^## ", md, flags=re.M)
@@ -144,6 +155,14 @@ def main():
                     cls = ' class="opener"'
                     first_done = True
                 out.append(f"<p{cls}>{inline(text)}</p>")
+                if roman == "I" and "line .ab. shown here" in text:
+                    out.append(figure(
+                        abline,
+                        'The line .ab. &mdash; the measuring datum printed in red '
+                        'beside this passage (after the manuscript), captioned '
+                        '<em>peso e grandezza del cavallo</em>, &ldquo;weight and '
+                        'size of the horse.&rdquo; The statue was to stand '
+                        'thirty-six times its length.', "plate abline"))
         return "\n".join(out)
 
     toc = "\n".join(
@@ -284,6 +303,10 @@ figure.plate figcaption{font-size:.78rem; letter-spacing:.14em; text-transform:u
 figure.plate .pn{color:var(--rubric); margin-right:.4em}
 figure.wide{margin:0 0 2rem}
 figure.hero-plate{margin:2.4rem auto 0; max-width:24rem}
+figure.abline{margin:1.8rem auto 2.2rem; max-width:30rem}
+figure.abline img{max-height:26rem; width:auto; border:0; background:transparent}
+figure.abline figcaption{text-transform:none; letter-spacing:.02em; font-size:.85rem;
+  font-style:italic; max-width:26rem; margin-inline:auto}
 :target{scroll-margin-top:1.5rem}
 @media (prefers-reduced-motion: no-preference){ html{scroll-behavior:smooth} }
 """
